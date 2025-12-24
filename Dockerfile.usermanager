@@ -1,0 +1,14 @@
+FROM python:3.13-slim
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+
+# Espone le porte REST API (8000) e gRPC (18072) come documentazione
+EXPOSE 8000
+EXPOSE 18072
+
+CMD ["python", "user_manager.py"]

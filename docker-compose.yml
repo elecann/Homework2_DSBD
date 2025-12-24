@@ -1,0 +1,182 @@
+services:
+  # DATABASE 
+  user_db:
+    image: mysql:8.0
+    container_name: mysql_db_container
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpassword
+      MYSQL_USER: myuser
+      MYSQL_PASSWORD: mypassword
+      MYSQL_DATABASE: user_db
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -h 127.0.0.1 -u myuser -pmypassword -e 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - user_db:/var/lib/mysql
+    networks:
+      - dsbd-network
+
+  data_db:
+    image: mysql:8.0
+    container_name: mysql_db2_container
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpassword2
+      MYSQL_USER: myuser2
+      MYSQL_PASSWORD: mypassword2
+      MYSQL_DATABASE: data_db
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -h 127.0.0.1 -u myuser2 -pmypassword2 -e 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - data_db:/var/lib/mysql
+    networks:
+      - dsbd-network
+
+  # USER MANAGER
+  user_manager_service:
+    build:
+      context: .
+      dockerfile: Dockerfile.usermanager
+    container_name: user_manager_container
+    depends_on:
+      user_db:
+        condition: service_healthy
+    environment:
+      DB_HOST: user_db
+      DB_PORT: 3306
+      DB_USER: myuser
+      DB_PASSWORD: mypassword
+      DB_NAME: user_db
+      USER_MANAGER_GRPC_PORT: 18072
+   
+    expose:
+      - "8000"       # Espone la porta SOLO all'interno della rete Docker
+      - "18072"
+    command: uvicorn user_manager:app --host 0.0.0.0 --port 8000
+    networks:
+      - dsbd-network
+
+  # DATA COLLECTOR
+  data_collector_service:
+    build:
+      context: .
+      dockerfile: Dockerfile.datacollector
+    container_name: data_collector_container
+    depends_on:
+      data_db:
+        condition: service_healthy
+      user_manager_service:
+        condition: service_started
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      DB_HOST: data_db
+      DB_PORT: 3306
+      DB_USER: myuser2
+      DB_PASSWORD: mypassword2
+      DB_NAME: data_db
+      USER_MANAGER_GRPC_HOST: user_manager_service
+      USER_MANAGER_GRPC_PORT: 18072
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC_ALERT: to-alert-system
+    env_file:
+      - .env
+
+    expose:
+      - "8001"      # Espone la porta SOLO all'interno della rete Docker
+    command: uvicorn data_collector:app --host 0.0.0.0 --port 8001
+    networks:
+      - dsbd-network
+
+  # API GATEWAY (NGINX) 
+  gateway:
+    image: nginx:latest
+    container_name: api_gateway
+    ports:
+      - "80:80"  # Unica porta aperta verso il mondo esterno
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - user_manager_service
+      - data_collector_service
+    networks:
+      - dsbd-network
+
+  kafka:
+    image: confluentinc/cp-kafka:7.4.0
+    hostname: kafka
+    container_name: kafka
+    ports:
+      - "29092:29092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    networks:
+      - dsbd-network
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.4.0
+    container_name: kafka_init_topics
+    depends_on:
+      - kafka
+    entrypoint: ["/bin/bash", "-c"]
+    command: |
+      echo "Waiting for Kafka..." &&
+      sleep 15 &&
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic to-alert-system --partitions 1 --replication-factor 1 &&
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic to-notifier --partitions 1 --replication-factor 1 &&
+      echo "Kafka topics created."
+    networks:
+      - dsbd-network
+
+  alert_system:
+    build:
+      context: .
+      dockerfile: Dockerfile.alertsystem
+    container_name: alert_system_container
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    networks:
+      - dsbd-network
+
+  notify:
+    build:
+      context: .
+      dockerfile: Dockerfile.notify
+    container_name: notify_container
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    networks:
+      - dsbd-network
+
+volumes:
+  user_db:
+  data_db:
+  kafka-data:
+
+networks:
+  dsbd-network:
+    driver: bridge
